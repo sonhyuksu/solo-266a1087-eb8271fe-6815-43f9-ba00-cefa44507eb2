@@ -20,8 +20,8 @@ check python3
 say "1) health"
 curl -sS "$BASE_URL/health"; echo
 
-say "1b) reset the demo area (free LBAs 0..20) so the script is re-runnable"
-for lba in $(seq 0 20); do
+say "1b) reset the demo area (free LBAs 0..40) so the script is re-runnable"
+for lba in $(seq 0 40); do
   curl -sS -X DELETE "$BASE_URL/blocks/$lba" >/dev/null
 done
 echo "demo area cleared"
@@ -76,7 +76,44 @@ curl -sS -X DELETE "$BASE_URL/blocks/20"; echo
 curl -sS -X POST -H 'Content-Type: application/json' \
   -d '{"source":10,"destination":19,"count":2}' "$BASE_URL/blocks/move" | python3 -m json.tool
 
-say "12) volume stats"
+say "12) BATCH ALLOCATE: two segments in one atomic request"
+echo "  seg0: 2 blocks, allowed window [0,16), alignment 4"
+echo "  seg1: 3 blocks, allowed window [16,32), alignment 8"
+curl -sS -X POST -H 'Content-Type: application/json' \
+  -d '{"segments":[
+        {"count":2,"range_start":0,"range_end":16,"alignment":4},
+        {"count":3,"range_start":16,"range_end":32,"alignment":8}
+      ]}' "$BASE_URL/blocks/allocate" | python3 -m json.tool
+echo "allocated blocks hold all-zero payloads but count as OCCUPIED (not holes):"
+curl -sS -o /dev/null -w "LBA0 status=%{http_code} (200=allocated zero block)\n" "$BASE_URL/blocks/0"
+
+say "13) GREEDY-MISS LAYOUT: first-fit per segment would fail, backtracking succeeds"
+for lba in $(seq 0 7); do
+  curl -sS -X DELETE "$BASE_URL/blocks/$lba" >/dev/null
+done
+echo "  seg0: 2 blocks in [0,8) aligned 4 (greedy would grab LBA 0..1)"
+echo "  seg1: 4 blocks in [0,5) aligned 4 (only LBA 0 can host it)"
+echo "  -> planner must place seg0 at 4 and seg1 at 0"
+curl -sS -X POST -H 'Content-Type: application/json' \
+  -d '{"segments":[
+        {"count":2,"range_start":0,"range_end":8,"alignment":4},
+        {"count":4,"range_start":0,"range_end":5,"alignment":4}
+      ]}' "$BASE_URL/blocks/allocate" | python3 -m json.tool
+
+say "14) NO-SOLUTION BATCH -> 409 and nothing is allocated"
+before=$(curl -sS "$BASE_URL/volume/stats" | python3 -c 'import sys,json;print(json.load(sys.stdin)["allocated_blocks"])')
+curl -sS -w "\nstatus=%{http_code}\n" -X POST -H 'Content-Type: application/json' \
+  -d '{"segments":[
+        {"count":4,"range_start":0,"range_end":6,"alignment":4},
+        {"count":4,"range_start":0,"range_end":6,"alignment":4}
+      ]}' "$BASE_URL/blocks/allocate"
+after=$(curl -sS "$BASE_URL/volume/stats" | python3 -c 'import sys,json;print(json.load(sys.stdin)["allocated_blocks"])')
+echo "allocated_blocks before=$before after=$after (must be equal: failed batch occupies nothing)"
+
+say "15) range query only ever shows complete pre/post-allocation states"
+curl -sS "$BASE_URL/ranges?start=0&count=32" | python3 -m json.tool
+
+say "16) volume stats"
 curl -sS "$BASE_URL/volume/stats" | python3 -m json.tool
 
 say "done"

@@ -16,7 +16,10 @@ from pydantic import BaseModel, Field
 from .storage import (
     BLOCK_SIZE,
     DEFAULT_VOLUME_BLOCKS,
+    MAX_BATCH_SEGMENTS,
+    AllocationRequest,
     DestinationOccupiedError,
+    NoSpaceError,
     VolumeError,
     VolumeStorage,
 )
@@ -29,6 +32,29 @@ class MoveRequest(BaseModel):
     source: int = Field(..., ge=0, description="source start LBA")
     destination: int = Field(..., ge=0, description="destination start LBA")
     count: int = Field(..., gt=0, description="number of 4 KiB blocks to move")
+
+
+class AllocateSegment(BaseModel):
+    count: int = Field(..., gt=0, description="number of contiguous 4 KiB blocks")
+    range_start: int = Field(
+        ..., ge=0, description="inclusive start of the allowed address window"
+    )
+    range_end: int = Field(
+        ..., gt=0,
+        description="exclusive end of the allowed address window (LBA not included)",
+    )
+    alignment: int = Field(
+        ..., gt=0, description="alignment unit in blocks; start LBA is a multiple"
+    )
+
+
+class AllocateBatchRequest(BaseModel):
+    segments: list[AllocateSegment] = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_BATCH_SEGMENTS,
+        description=f"1..{MAX_BATCH_SEGMENTS} segments placed in one atomic batch",
+    )
 
 
 storage: VolumeStorage | None = None
@@ -46,11 +72,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Single-Volume Block Move API",
-    version="1.0.0",
+    title="Single-Volume Block Management API",
+    version="1.1.0",
     description=(
         "Manage one virtual volume as 4 KiB blocks in SQLite. "
-        "Query holes/allocated blocks and move overlapping block ranges."
+        "Query holes/allocated blocks, move overlapping block ranges and "
+        "atomically allocate batches of up to three contiguous aligned segments."
     ),
     lifespan=lifespan,
 )
@@ -119,4 +146,36 @@ def move_blocks(body: MoveRequest) -> dict:
         "destination": result.destination,
         "moved_blocks": result.moved_blocks,
         "rewritten_blocks": result.rewritten_blocks,
+    }
+
+
+@app.post(
+    "/blocks/allocate",
+    tags=["allocation"],
+    responses={
+        409: {"description": "batch cannot be placed under the current state"},
+        422: {"description": "invalid segment parameters"},
+    },
+)
+def allocate_batch(body: AllocateBatchRequest) -> dict:
+    """Allocate up to three contiguous, aligned, mutually disjoint segments.
+
+    Planning and occupancy share one committed volume state: on success every
+    chosen block is inserted as an all-zero block in the same transaction; on
+    failure (no feasible placement or a write error) nothing is allocated.
+    """
+    requests = [
+        AllocationRequest(
+            count=seg.count,
+            range_start=seg.range_start,
+            range_end=seg.range_end,
+            alignment=seg.alignment,
+        )
+        for seg in body.segments
+    ]
+    result = get_storage().allocate_batch(requests)
+    return {
+        "segments": list(result.segments),
+        "allocated_blocks": result.allocated_blocks,
+        "longest_hole_blocks": result.longest_hole,
     }

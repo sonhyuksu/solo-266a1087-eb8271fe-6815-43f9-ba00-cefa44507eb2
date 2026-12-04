@@ -62,12 +62,14 @@ def test_concurrent_moves_keep_allocation_total_and_readable_payloads(store):
             count = rng.randrange(1, n - start + 1)
             info = store.range_info(start, count)
             # holes and allocated blocks partition the interval exactly once
+            # within this single coherent call
             partition = sorted(info["allocated_blocks"] + info["hole_blocks"])
             assert partition == list(range(start, start + count))
-            # every allocated block is readable with a full 4 KiB payload
-            for lba in info["allocated_blocks"]:
-                data = store.read_block(lba)
-                assert data is not None and len(data) == BLOCK_SIZE
+            # the extents must agree with the LBA lists
+            rebuilt: list[int] = []
+            for ext in info["allocated_extents"]:
+                rebuilt.extend(range(ext["start"], ext["end"] + 1))
+            assert rebuilt == info["allocated_blocks"]
             checks += 1
 
     threads = [threading.Thread(target=writer, args=(i,)) for i in range(4)]
@@ -85,3 +87,9 @@ def test_concurrent_moves_keep_allocation_total_and_readable_payloads(store):
     # Final state is fully consistent: no LBA is both hole and allocated.
     info = store.range_info(0, n)
     assert len(info["allocated_blocks"]) + len(info["hole_blocks"]) == n
+    # On the quiescent snapshot every allocated block has a full 4 KiB row.
+    for lba in info["allocated_blocks"]:
+        data = store.read_block(lba)
+        assert data is not None and len(data) == BLOCK_SIZE
+    for lba in info["hole_blocks"]:
+        assert store.read_block(lba) is None
