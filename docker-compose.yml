@@ -1,0 +1,18 @@
+services:
+  volume-api:
+    build: .
+    image: volume-api:latest
+    container_name: volume-api
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite database file lives on the mounted volume so data survives restarts
+      VOLUME_DB_PATH: /data/volume.db
+      # Volume size in 4 KiB blocks (default 1024 = 4 MiB)
+      VOLUME_BLOCKS: "1024"
+    volumes:
+      - volume-data:/data
+    restart: unless-stopped
+
+volumes:
+  volume-data:
